@@ -1,306 +1,212 @@
+import asyncio
+from contextlib import nullcontext
+import hashlib
 import json
+import mimetypes
 import os
-import re
+import tempfile
 import time
-from datetime import datetime
+import unicodedata
+from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import requests
-from bs4 import BeautifulSoup
 
-# فقط کانال‌های مدنظر شما (بدون اضافه/کم)
-CHANNELS = [
-    {"username": "bourse24ir", "label": "بورس ۲۴"},
-    {"username": "tejaratnews", "label": "تجارت نیوز"},
-    {"username": "MarketSummary", "label": "خلاصه بازار"},
-    {"username": "rahavard365", "label": "ره‌آورد ۳۶۵"},
-    {"username": "etfplus", "label": "ETF Plus"},
-    {"username": "rasadkhoneh", "label": "رصدخونه"},
-    {"username": "parsistahlil", "label": "پارسیس تحلیل"},
-    {"username": "pouyanbrokerage", "label": "پویان کارگزاری"},
-    {"username": "Mehdiafzaliaan", "label": "مهدی افضلیان"},
-    {"username": "option_school", "label": "Option School"},
-    {"username": "dndir", "label": "دی ان دی"},
-    {"username": "option_cofe", "label": "کافه آپشن"},
-    {"username": "trade_fundd", "label": "ترید فاند"},
-    {"username": "donya_e_eqtesad", "label": "دنیای اقتصاد"},
-    {"username": "shirazneowave", "label": "شیراز نئوویو"},
-    {"username": "bourse_traderir", "label": "Bourse Trader"},
-    {"username": "pishrobroker", "label": "پیشرو بروکر"},
-    {"username": "DataTechnical", "label": "Data Technical"},
-    {"username": "MomeniMohsen", "label": "محسن مومنی"},
-    {"username": "bamdad_institute", "label": "موسسه بامداد"},
-    {"username": "kiancasts", "label": "KianCasts"},
-    {"username": "feghtesad", "label": "فقط اقتصاد (تلگرام)"},
-    {"username": "MetaWave", "label": "متا ویو"},
-    {"username": "NoavaranAmin", "label": "نوآوران امین"},
-    {"username": "ebi_hajiahmadi_Official", "label": "ابی حاجی احمدی"},
-    {"username": "StockArk", "label": "StockArk"},
-    {"username": "OptionBaaz", "label": "OptionBaaz"},
-    {"username": "AgahMoshaver", "label": "آگاه مشاور"},
-    {"username": "lamozsh_borsl", "label": "آموزش بورس"},
-    {"username": "betasahm1", "label": "بتاسهم"},
-    {"username": "NAVSTOCK", "label": "NAVSTOCK"},
-]
-
-STATE_FILE = Path("channels_state.json")
-
-REQUEST_TIMEOUT = 30
-MAX_CAPTION_LENGTH = 1024
-MAX_TEXT_LENGTH = 4096
-
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
-BALE_BOT_TOKEN = os.getenv("BALE_BOT_TOKEN", "").strip()
-BALE_CHANNEL_ID = os.getenv("BALE_CHANNEL_ID", "").strip()
-
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/125.0.0.0 Safari/537.36"
-    )
+CHANNELS = {
+    'MarketSummary': 'خلاصه بازار', 'rahavard365': 'ره‌آورد ۳۶۵',
+    'rasadkhoneh': 'رصدخونه', 'parsistahlil': 'پارسیس تحلیل',
+    'pouyanbrokerage': 'پویان کارگزاری', 'dndir': 'دی ان دی',
+    'trade_fundd': 'ترید فاند', 'donya_e_eqtesad': 'دنیای اقتصاد',
+    'shirazneowave': 'شیراز نئوویو', 'pishrobroker': 'پیشرو بروکر',
+    'DataTechnical': 'Data Technical', 'MomeniMohsen': 'محسن مومنی',
+    'MetaWave': 'متا ویو', 'NoavaranAmin': 'نوآوران امین',
+    'ebi_hajiahmadi_Official': 'ابی حاجی احمدی', 'StockArk': 'StockArk',
+    'OptionBaaz': 'OptionBaaz', 'AgahMoshaver': 'آگاه مشاور',
+    'betasahm1': 'بتاسهم', 'NAVSTOCK': 'NAVSTOCK',
 }
-
-TEHRAN_TZ = ZoneInfo("Asia/Tehran")
-
-
-def load_state():
-    if not STATE_FILE.exists():
-        return {}
-    try:
-        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        return data.get("channels", {})
-    except Exception as e:
-        print(f"خطا در خواندن فایل وضعیت: {e}")
-        return {}
+PROFILE = 'navidkhodaei.official'
+STATE = Path('channels_state.json')
+LIMIT = 50_000_000
+TZ = ZoneInfo('Asia/Tehran')
 
 
-def save_state(channels_state):
-    tmp = STATE_FILE.with_suffix(".tmp")
-    data = {"channels": channels_state}
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(STATE_FILE)
+def save(state):
+    tmp = STATE.with_suffix('.tmp')
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding='utf8')
+    tmp.replace(STATE)
 
 
-def extract_image_url(photo_element):
-    if not photo_element:
-        return None
-    style = photo_element.get("style", "")
-    m = re.search(r"url\(['\"]?(.*?)['\"]?\)", style)
-    return m.group(1) if m else None
+def destinations():
+    result = {}
+    for name, prefix, url in [('telegram', '', 'https://api.telegram.org/bot'),
+                              ('bale', 'BALE_', 'https://tapi.bale.ai/bot')]:
+        token = os.getenv(prefix + 'BOT_TOKEN', '').strip()
+        chat = os.getenv(prefix + 'CHANNEL_ID', '').strip()
+        if bool(token) != bool(chat):
+            raise ValueError('Incomplete destination: ' + name)
+        if token:
+            result[name + ':' + chat] = (url + token, chat)
+    if not result:
+        raise ValueError('No destination configured')
+    return result
 
 
-def get_message_text(message_el):
-    text_el = message_el.find("div", class_="tgme_widget_message_text")
-    if not text_el:
-        return ""
-    return text_el.get_text("\n", strip=True)
+def fingerprint(text, path):
+    if path:
+        with path.open('rb') as f:
+            return 'file:' + hashlib.file_digest(f, 'sha256').hexdigest()
+    norm = unicodedata.normalize('NFKC', text).translate(str.maketrans({'ي':'ی','ك':'ک','\u200c':' '}))
+    return 'text:' + hashlib.sha256(' '.join(norm.casefold().split()).encode()).hexdigest()
 
 
-def parse_post_time(message_el):
-    time_el = message_el.find("time")
-    if time_el and time_el.get("datetime"):
-        dt_str = time_el.get("datetime")
+def deliver(state, targets, text, source, path=None, kind=None):
+    key = fingerprint(text, path)
+    if path and path.stat().st_size > LIMIT:
+        raise ValueError('Attachment exceeds upload limit')
+    # Bot APIs have no idempotency key. Reserve before POST, never retry an ambiguous upload blindly.
+    for target, (endpoint, chat) in targets.items():
+        ledger = state.setdefault('receipts', {}).setdefault(target, {})
+        if ledger.get(key) == 'sent':
+            continue
+        if key in ledger:
+            raise RuntimeError(f'Unconfirmed delivery: {target} {key}')
+        suffix = '\n\n📎 ' + source
+        n = (1024 if path else 4096) - len(suffix.encode('utf-16-le')) // 2
+        body = text.encode('utf-16-le')[:2*n].decode('utf-16-le', 'ignore') + suffix
+        ledger[key] = 'pending'
+        save(state)
+        method = 'send' + kind.title() if path else 'sendMessage'
+        data = {'chat_id': chat, ('caption' if path else 'text'): body.strip()}
+        with (path.open('rb') if path else nullcontext()) as stream:
+            resp = requests.post(endpoint + '/' + method, data=data,
+                                 files={kind: (path.name, stream, mimetypes.guess_type(path.name)[0] or 'application/octet-stream')} if path else None,
+                                 timeout=(20, 180))
+        payload = resp.json()
+        if payload.get('ok') is False and resp.status_code < 500:
+            del ledger[key]
+            save(state)
+            raise RuntimeError(f'{target}: upload rejected ({payload.get("error_code")})')
+        if not resp.ok or payload.get('ok') is not True:
+            raise RuntimeError('Unconfirmed upload')
+        ledger[key] = 'sent'
+        save(state)
+        time.sleep(1.2)
+
+
+async def channel(client, state, targets, user, label):
+    old = state['channels'].get(user, 0)
+    cursor = old if isinstance(old, int) else old['last_id']
+    args = {'min_id': cursor} if cursor else {'offset_date': datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0)}
+    async for m in client.iter_messages(user, reverse=True, **args):
+        text = m.raw_text or ''
+        with tempfile.TemporaryDirectory() as folder:
+            path = kind = None
+            if m.photo or m.document:
+                if m.file.size and m.file.size > LIMIT:
+                    raise ValueError(f'{user}/{m.id}: attachment exceeds limit')
+                kind = ('photo' if m.photo else 'voice' if m.voice else 'audio' if m.audio else
+                        'video' if m.video and not m.gif else 'document')
+                filename = Path(m.file.name or ('media' + (m.file.ext or '.bin'))).name
+                downloaded = await client.download_media(m, file=str(Path(folder) / filename))
+                if not downloaded or not Path(downloaded).is_file():
+                    raise RuntimeError('Attachment download failed')
+                path = Path(downloaded)
+            if text or path:
+                deliver(state, targets, text, f'@{user} ({label})', path, kind)
+        state['channels'][user] = {'last_id': m.id}
+        save(state)
+
+
+def instagram(state, targets):
+    import instaloader
+    loader = instaloader.Instaloader(max_connection_attempts=2)
+    cookie = os.getenv('IG_SESSIONID', '').strip()
+    if cookie:
+        loader.context._session.cookies.set('sessionid', cookie, domain='.instagram.com')
+        loader.context.username = loader.test_login()
+        if not loader.context.username:
+            raise ValueError('Invalid Instagram session')
+    profile = instaloader.Profile.from_username(loader.context, PROFILE)
+    failed = []
+    for feed, iterator in [('reels', profile.get_reels), ('posts', profile.get_posts)]:
         try:
-            dt = datetime.fromisoformat(dt_str)
-            return dt.astimezone(TEHRAN_TZ)
-        except Exception:
-            return None
-    return None
+            instagram_feed(state, targets, feed, iterator)
+        except Exception as exc:
+            failed.append((feed, type(exc).__name__))
+    if failed:
+        print('Instagram:', failed)
+        raise RuntimeError('Instagram feed incomplete')
 
 
-def fetch_channel_messages(username):
-    url = f"https://t.me/s/{username}"
-    r = requests.get(url, headers=HEADERS, timeout=REQUEST_TIMEOUT)
-    # بعضی مواقع صفحه 200 می‌دهد اما محتوا "channel is private" یا ... است
-    r.raise_for_status()
-    return r.text
-
-
-def parse_messages_html(html):
-    soup = BeautifulSoup(html, "html.parser")
-    return soup.find_all("div", class_=re.compile(r"\btgme_widget_message\b"))
-
-
-def parse_posts(messages, last_id, seen_ids):
+def instagram_feed(state, targets, feed, iterator):
+    ig = state.setdefault('instagram', {}).setdefault(feed, {})
+    if 'since' not in ig:
+        ig['since'] = int(datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+        save(state)
     posts = []
-    now_tehran = datetime.now(TEHRAN_TZ)
-    today_start = now_tehran.replace(hour=0, minute=0, second=0, microsecond=0)
-
-    for msg in messages:
-        data_post = msg.get("data-post", "")
-        if "/" not in data_post:
+    for index, post in enumerate(iterator()):
+        stamp = int(post.date_utc.replace(tzinfo=timezone.utc).timestamp())
+        if stamp < ig['since']:
+            if index >= 3:  # pinned posts can precede the chronological feed
+                break
             continue
+        if post.shortcode not in ig.get('done', []):
+            posts.append((stamp, post))
+    for stamp, post in sorted(posts, key=lambda p:p[0]):
+        urls = ([node.video_url for node in post.get_sidecar_nodes() if node.is_video]
+                if post.typename == 'GraphSidecar' else [post.video_url] if post.is_video else [])
+        for url in urls:
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / (post.shortcode + '.mp4')
+                with requests.get(url, stream=True, timeout=(20, 90)) as r:
+                    r.raise_for_status()
+                    if r.headers.get('Content-Type', '').startswith('text/'):
+                        raise ValueError('Expected video, received text')
+                    with path.open('wb') as f:
+                        for block in r.iter_content(256*1024):
+                            f.write(block)
+                            if f.tell() > LIMIT:
+                                raise ValueError('Instagram video exceeds limit')
+                if not path.stat().st_size:
+                    raise ValueError('Empty Instagram video')
+                deliver(state, targets, post.caption or '', 'https://www.instagram.com/p/' + post.shortcode + '/', path, 'video')
+        if stamp > ig['since']:
+            ig.update(since=stamp, done=[])
+        ig.setdefault('done', []).append(post.shortcode)
+        save(state)
 
+
+async def main():
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+    state = json.loads(STATE.read_text(encoding='utf8')) if STATE.exists() else {'channels': {}}
+    targets = destinations()
+    errors = []
+    try:
+        client = TelegramClient(StringSession(os.environ['TG_SESSION']), int(os.environ['TG_API_ID']), os.environ['TG_API_HASH'])
+        await client.connect()
         try:
-            msg_id = int(data_post.rsplit("/", 1)[-1])
-        except ValueError:
-            continue
-
-        # جلوگیری از تکرار
-        if msg_id in seen_ids:
-            continue
-        if last_id > 0 and msg_id <= last_id:
-            continue
-
-        # اجرای اول: فقط از امروز
-        if last_id == 0:
-            msg_time = parse_post_time(msg)
-            if not msg_time or msg_time < today_start:
-                continue
-
-        photo_el = msg.find("a", class_=re.compile(r"\btgme_widget_message_photo_wrap\b"))
-        image_url = extract_image_url(photo_el)
-        text = get_message_text(msg)
-
-        # اگر هیچ چیز نداشت
-        if not image_url and not text:
-            continue
-
-        posts.append({"id": msg_id, "image_url": image_url, "text": text})
-
-    return sorted(posts, key=lambda x: x["id"])
-
-
-def format_content(text, username, label, is_photo=False):
-    source_tag = f"📎 منبع: @{username} ({label})"
-    full = f"{text}\n\n{source_tag}" if text else source_tag
-    max_len = MAX_CAPTION_LENGTH if is_photo else MAX_TEXT_LENGTH
-    if len(full) > max_len:
-        full = full[: max_len - 3].rstrip() + "..."
-    return full
-
-
-def send_photo(endpoint, token, chat_id, image_bytes, caption, name):
-    if not token or not chat_id:
-        return False
+            if not await client.is_user_authorized():
+                raise ValueError('Invalid Telegram session')
+            for user, label in CHANNELS.items():
+                try:
+                    await channel(client, state, targets, user, label)
+                except Exception as exc:
+                    errors.append((user, type(exc).__name__))
+                    if isinstance(exc, (RuntimeError, ValueError)):
+                        print(user, str(exc) if type(exc) in (RuntimeError, ValueError) else type(exc).__name__)
+        finally:
+            await client.disconnect()
+    except Exception as exc:
+        errors.append(('Telegram setup', type(exc).__name__))
     try:
-        files = {"photo": ("image.jpg", image_bytes)}
-        data = {"chat_id": chat_id, "caption": caption}
-        res = requests.post(f"{endpoint}{token}/sendPhoto", data=data, files=files, timeout=REQUEST_TIMEOUT)
-        if res.status_code == 200:
-            print(f"[{name}] ارسال عکس OK")
-            return True
-        print(f"[{name}] خطای ارسال عکس: {res.text}")
-        return False
-    except Exception as e:
-        print(f"[{name}] استثنا ارسال عکس: {e}")
-        return False
+        instagram(state, targets)
+    except Exception as exc:
+        errors.append(('Instagram', type(exc).__name__))
+    if errors:
+        raise SystemExit(f'Sources requiring attention: {errors}')
 
 
-def send_message(endpoint, token, chat_id, text, name):
-    if not token or not chat_id:
-        return False
-    try:
-        data = {"chat_id": chat_id, "text": text}
-        res = requests.post(f"{endpoint}{token}/sendMessage", data=data, timeout=REQUEST_TIMEOUT)
-        if res.status_code == 200:
-            print(f"[{name}] ارسال متن OK")
-            return True
-        print(f"[{name}] خطای ارسال متن: {res.text}")
-        return False
-    except Exception as e:
-        print(f"[{name}] استثنا ارسال متن: {e}")
-        return False
-
-
-def deliver_post(post, username, label):
-    is_photo = bool(post["image_url"])
-    content = format_content(post["text"], username, label, is_photo=is_photo)
-
-    ok_any = False
-
-    if is_photo:
-        try:
-            img = requests.get(post["image_url"], headers=HEADERS, timeout=REQUEST_TIMEOUT)
-            img.raise_for_status()
-            img_bytes = img.content
-        except Exception as e:
-            print(f"خطا در دانلود عکس @{username}/{post['id']}: {e}")
-            img_bytes = None
-
-        if img_bytes:
-            ok1 = send_photo("https://api.telegram.org/bot", BOT_TOKEN, CHANNEL_ID, img_bytes, content, "Telegram")
-            ok2 = send_photo("https://tapi.bale.ai/bot", BALE_BOT_TOKEN, BALE_CHANNEL_ID, img_bytes, content, "Bale")
-            ok_any = ok1 or ok2
-        else:
-            ok1 = send_message("https://api.telegram.org/bot", BOT_TOKEN, CHANNEL_ID, content, "Telegram")
-            ok2 = send_message("https://tapi.bale.ai/bot", BALE_BOT_TOKEN, BALE_CHANNEL_ID, content, "Bale")
-            ok_any = ok1 or ok2
-    else:
-        ok1 = send_message("https://api.telegram.org/bot", BOT_TOKEN, CHANNEL_ID, content, "Telegram")
-        ok2 = send_message("https://tapi.bale.ai/bot", BALE_BOT_TOKEN, BALE_CHANNEL_ID, content, "Bale")
-        ok_any = ok1 or ok2
-
-    time.sleep(1.2)
-    return ok_any
-
-
-def process_channel(chan_info, channels_state):
-    username = chan_info["username"]
-    label = chan_info["label"]
-
-    chan_data = channels_state.get(username, {})
-    if isinstance(chan_data, int):
-        last_id = chan_data
-        seen_ids = [last_id] if last_id > 0 else []
-    else:
-        last_id = int(chan_data.get("last_id", 0))
-        seen_ids = list(chan_data.get("seen_ids", []))
-
-    print("\n==========================================")
-    print(f"بررسی Telegram @{username} ({label}) | last_id={last_id}")
-
-    try:
-        html = fetch_channel_messages(username)
-        messages = parse_messages_html(html)
-
-        # اگر صفحه چیزی شبیه Access Denied/Private داشت، لاگ بده
-        if "Access Denied" in html or "access denied" in html.lower():
-            print(f"⚠️ @{username}: Access Denied")
-        if "If you have Telegram" in html and len(messages) == 0:
-            print(f"⚠️ @{username}: احتمالاً private/blocked یا HTML غیرقابل‌خواندن")
-
-    except Exception as e:
-        print(f"خطا در دریافت @{username}: {e}")
-        return {"last_id": last_id, "seen_ids": seen_ids}
-
-    posts = parse_posts(messages, last_id, seen_ids)
-    if not posts:
-        print("هیچ پیام جدیدی وجود ندارد.")
-        return {"last_id": last_id, "seen_ids": seen_ids}
-
-    new_last_id = last_id
-    new_seen = list(seen_ids)
-
-    for post in posts:
-        print(f"ارسال @{username} پیام {post['id']} ...")
-        ok = deliver_post(post, username, label)
-
-        # فقط اگر واقعاً ارسال شد، وضعیت جلو برود
-        if ok:
-            new_last_id = max(new_last_id, post["id"])
-            if post["id"] not in new_seen:
-                new_seen.append(post["id"])
-        else:
-            print(f"⚠️ ارسال ناموفق @{username}/{post['id']} -> last_id جلو نرفت")
-
-    new_seen = new_seen[-200:]
-    return {"last_id": new_last_id, "seen_ids": new_seen}
-
-
-def main():
-    channels_state = load_state()
-
-    for chan in CHANNELS:
-        res = process_channel(chan, channels_state)
-        channels_state[chan["username"]] = res
-        save_state(channels_state)
-
-    print("\nپایان.")
-
-
-if __name__ == "__main__":
-    main()
+if __name__ == '__main__':
+    asyncio.run(main())
